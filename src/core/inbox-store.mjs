@@ -168,7 +168,9 @@ function turnMetadata(row) {
 
 // The caller provides a trusted file path in its private state directory (with
 // restricted ACLs on Windows). Neither transports nor user input choose the path.
-export function openChannelInbox(file, { capacity = 1000, now = Date.now, leaseMs = LEASE_MS, archive = null, outbox = null } = {}) {
+export function openChannelInbox(file, {
+  capacity = 1000, now = Date.now, leaseMs = LEASE_MS, archive = null, outbox = null, getOutbox = () => outbox,
+} = {}) {
   if (!Number.isSafeInteger(capacity) || capacity < 1) throw new RangeError('Invalid inbox capacity');
   if (!Number.isSafeInteger(leaseMs) || leaseMs < 1 || leaseMs > HOUR_MS) throw new RangeError('Invalid execution lease duration');
   try {
@@ -727,7 +729,7 @@ export function openChannelInbox(file, { capacity = 1000, now = Date.now, leaseM
       return write(() => archiveWrite(() => {
         const messageKey = archive.forget(conversationKey, recordId);
         if (!messageKey) return { status: 'not_found' };
-        outbox?.clearConfirmation(account, messageKey);
+        getOutbox()?.clearConfirmation(account, messageKey);
         const row = findPending.get(scope, messageKey);
         if (row) completeTask(row.seq);
         forgetTextProjection.run(scope, taskIdFor(messageKey));
@@ -963,6 +965,7 @@ export function openChannelInbox(file, { capacity = 1000, now = Date.now, leaseM
   }
 
   function projectNextConfirmation(account) {
+    const outbox = getOutbox();
     if (!outbox) return { status: 'idle' };
     return write(() => archiveWrite(() => {
       const confirmation = outbox.nextConfirmation(account);

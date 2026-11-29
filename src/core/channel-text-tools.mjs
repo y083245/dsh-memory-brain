@@ -19,7 +19,9 @@ function hasDataKeys(value, keys) {
     keys.every((key) => Object.hasOwn(Object.getOwnPropertyDescriptor(value, key) ?? {}, 'value'));
 }
 
-export function createChannelTextTools({ store, adapterFor, isSensitive, authorizeSource, findTextSession, isSilent }) {
+export function createChannelTextTools({
+  store, adapterFor, isSensitive, authorizeSource, findTextSession, isSilent, authorizeReminder,
+}) {
   if (typeof authorizeSource !== 'function') throw new TypeError('Invalid channel text source authorizer');
   const key = randomBytes(32);
 
@@ -67,7 +69,10 @@ export function createChannelTextTools({ store, adapterFor, isSensitive, authori
 
   const sender = createChannelTextSender({
     store, adapterFor, isSensitive,
-    authorize({ operationId, authorizationId, source }, conversation, { phase, replyTo }) {
+    authorize(context, conversation, options) {
+      const { operationId, authorizationId, source } = context;
+      const { phase, replyTo } = options;
+      if (operationId.startsWith('reminder_')) return authorizeReminder?.(context, conversation, options);
       const authorization = AUTHORIZATION_ID.exec(authorizationId);
       if (!authorization || !source) return null;
       const conversationKey = encodeConversationKey(conversation);
@@ -135,7 +140,12 @@ export function createChannelTextTools({ store, adapterFor, isSensitive, authori
     }
   }
 
-  return { registerTurn, invokeTextTool, deliverNextText: sender.deliverNext };
+  return {
+    registerTurn, invokeTextTool, deliverNextText: sender.deliverNext,
+    submitReminderText: (context, conversation, text) =>
+      typeof context?.operationId === 'string' && context.operationId.startsWith('reminder_')
+        ? sender.submitText(context, conversation, text) : { status: 'denied' },
+  };
 }
 
 export function createChannelCommonToolGrants({ actions, authorizeSource, findTextSession }) {

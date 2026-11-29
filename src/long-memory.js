@@ -18,7 +18,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { withChannelLedger } from './core/channel-ledger.mjs';
+import { getChannelReminder, listChannelDueReminders, withChannelLedger } from './core/channel-ledger.mjs';
 import { canonicalLegacyQQKey } from './core/identity.mjs';
 import { channelArchiveDirectory, createChannelArchive } from './core/channel-archive.mjs';
 import { normalizeDateRange, normalizeKeywords } from './memory-rag-client.js';
@@ -1458,6 +1458,8 @@ export function createLongMemory({ stateDir, redact = (s) => s, log = () => {}, 
   return {
     CATEGORIES,
     ...qqLedger, channelMemory, sharedChannelMemory,
+    listChannelDueReminders: (account, range) => listChannelDueReminders(stateDir, account, range),
+    getChannelReminder: (source, itemId) => getChannelReminder(stateDir, source, itemId),
     archive, channelArchive, hasArchive, search, searchChannelHistory, archiveStats, archiveKeys,
     // RAG_PATCH（P2）：控制台的存档浏览 / 删除，以及给状态页看的遗忘请求队列
     listArchiveRows, deleteArchiveRows, pendingForgetKeys,

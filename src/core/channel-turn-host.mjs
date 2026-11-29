@@ -192,7 +192,9 @@ export function createHostedChannelTurnRunner({
   });
   return {
     ...runner, invalidateSource: host.invalidateSource,
-    ...(tools && { invokeTextTool: tools.invokeTextTool, deliverNextText: tools.deliverNextText }),
+    ...(tools && {
+      invokeTextTool: tools.invokeTextTool, deliverNextText: tools.deliverNextText, submitReminderText: tools.submitReminderText,
+    }),
     ...(common && { invokeCommonTool: common.invokeCommonTool }),
   };
 }

@@ -158,6 +158,10 @@ export function openChannelOutbox(file, { now = Date.now, capacity = 1000, lease
   `);
   const getHash = db.prepare('SELECT plan_hash FROM outbox_operations WHERE scope = ? AND operation_id = ?');
   const activeCount = db.prepare(`SELECT count(*) AS count FROM outbox_operations WHERE scope = ? AND ${ACTIVE}`);
+  const activeReminder = db.prepare(`
+    SELECT 1 FROM outbox_operations WHERE scope = ? AND ${ACTIVE}
+      AND substr(operation_id, 1, 9) = 'reminder_' LIMIT 1
+  `);
   const terminalProjectionCount = db.prepare(`
     SELECT count(DISTINCT c.operation_seq) AS count
     FROM outbox_confirmations c JOIN outbox_operations o ON o.seq = c.operation_seq
@@ -190,18 +194,27 @@ export function openChannelOutbox(file, { now = Date.now, capacity = 1000, lease
     SELECT o.seq, o.operation_id, o.conversation_key, o.source, o.reply_to, o.authorization_id,
       s.position, s.send_id, s.text, s.attempts
     FROM outbox_operations o JOIN outbox_segments s ON s.operation_seq = o.seq AND s.position = o.next_position
-    WHERE o.scope = ? AND o.${ACTIVE} AND o.status = 'pending' AND s.available_at <= ?
+    WHERE o.scope = $scope AND o.${ACTIVE} AND o.status = 'pending' AND s.available_at <= $timestamp
+      AND ($remindersOnly = 0 OR substr(o.operation_id, 1, 9) = 'reminder_')
       AND NOT EXISTS (
         SELECT 1 FROM outbox_operations prior
         WHERE prior.scope = o.scope AND prior.conversation_key = o.conversation_key AND prior.seq < o.seq
-          AND prior.${ACTIVE}
+          AND prior.${ACTIVE} AND ($remindersOnly = 0 OR substr(prior.operation_id, 1, 9) = 'reminder_')
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM outbox_operations active
+        JOIN outbox_segments claimed
+          ON claimed.operation_seq = active.seq AND claimed.position = active.next_position
+        WHERE active.scope = o.scope AND active.conversation_key = o.conversation_key
+          AND active.status = 'sending' AND claimed.expires_at > $timestamp
       )
     ORDER BY o.seq LIMIT 1
   `);
   const expiredClaims = db.prepare(`
     SELECT o.seq, s.position
     FROM outbox_operations o JOIN outbox_segments s ON s.operation_seq = o.seq AND s.position = o.next_position
-    WHERE o.scope = ? AND o.${ACTIVE} AND o.status = 'sending' AND s.expires_at <= ?
+    WHERE o.scope = $scope AND o.${ACTIVE} AND o.status = 'sending' AND s.expires_at <= $timestamp
+      AND ($remindersOnly = 0 OR substr(o.operation_id, 1, 9) = 'reminder_')
   `);
   const findClaim = db.prepare(`
     SELECT o.seq, o.conversation_key, o.reply_to, s.position, s.expires_at, s.text
@@ -306,6 +319,9 @@ export function openChannelOutbox(file, { now = Date.now, capacity = 1000, lease
     hasActive(account) {
       return activeCount.get(scopeOf(account)).count > 0;
     },
+    hasActiveReminders(account) {
+      return !!activeReminder.get(scopeOf(account));
+    },
     confirmationAccounts() {
       return readAccounts(confirmationScopes.all());
     },
@@ -371,13 +387,15 @@ export function openChannelOutbox(file, { now = Date.now, capacity = 1000, lease
       const { confirmedCount, lastSentAt } = conversationStats.get(scopeOf(conversation), encodeConversationKey(conversation));
       return { confirmedCount, lastSentAt };
     },
-    claim(account) {
+    claim(account, { remindersOnly = false } = {}) {
       const scope = scopeOf(account);
       return transact(() => {
-        const timestamp = readTime();
+        const query = { $scope: scope, $timestamp: readTime(), $remindersOnly: Number(remindersOnly === true) };
         // An expired sender may have reached the platform. Record the ambiguity durably.
-        for (const expired of expiredClaims.all(scope, timestamp)) stopOperation(expired, 'unknown');
-        const next = nextToClaim.get(scope, timestamp);
+        // A host without DSH text tools owns only its reminder operations.
+        for (const expired of expiredClaims.all(query)) stopOperation(expired, 'unknown');
+        const next = nextToClaim.get(query);
+        const timestamp = query.$timestamp;
         if (!next) return null;
         const token = randomUUID();
         const expiresAt = timestamp + leaseMs;

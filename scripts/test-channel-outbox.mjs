@@ -171,6 +171,38 @@ test('restart converts expired sends to unknown and keeps earlier confirmations 
   }
 });
 
+test('a reminder-only worker preserves old tool rows and waits for a current tool send', (t) => {
+  const fixtureData = fixture(t);
+  const { store } = fixtureData;
+  const earlierTool = plan('tool_first', { threadId: '7' });
+  const reminder = plan('reminder_' + '1'.repeat(64), { threadId: '7' });
+  store.enqueue(earlierTool);
+  const toolClaim = store.claim(telegram);
+  store.enqueue(reminder);
+
+  assert.equal(store.claim(telegram, { remindersOnly: true }), null);
+  fixtureData.advance(150);
+  const reminderClaim = store.claim(telegram, { remindersOnly: true });
+  assert.equal(reminderClaim?.operationId, reminder.operationId);
+  assert.equal(store.get(telegram, earlierTool.operationId).status, 'sending');
+  assert.equal(store.claim(telegram, { remindersOnly: true }), null);
+  assert.equal(toolClaim.operationId, earlierTool.operationId);
+});
+
+test('a live reminder claim blocks earlier tool work for that conversation', (t) => {
+  const { store } = fixture(t);
+  const earlierTool = plan('tool_first', { threadId: '7' });
+  const reminder = plan('reminder_' + '1'.repeat(64), { threadId: '7' });
+  store.enqueue(earlierTool);
+  store.enqueue(reminder);
+
+  const reminderClaim = store.claim(telegram, { remindersOnly: true });
+  assert.equal(reminderClaim?.operationId, reminder.operationId);
+  assert.equal(store.claim(telegram), null);
+  store.settle(telegram, reminderClaim, { status: 'sent', platformMessageId: '92' });
+  assert.equal(store.claim(telegram)?.operationId, earlierTool.operationId);
+});
+
 test('confirmed counts and latest timestamps are scoped while full delivery requires all segments', (t) => {
   const f = fixture(t);
   const secondConnection = f.open();

@@ -4,6 +4,8 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { createChannelCommonTools } from '../core/channel-common-tools.mjs';
 import { resolveTextTarget } from '../core/channel-intake.mjs';
+import { createChannelReminders, readChannelReminderPolicy } from '../core/channel-reminders.mjs';
+import { createChannelTextSender } from '../core/channel-text-sender.mjs';
 import { startChannelToolServer } from '../core/channel-tool-server.mjs';
 import { createHostedChannelTurnRunner } from '../core/channel-turn-host.mjs';
 import { decodeIdentityKey, encodeConversationKey, readAccountRef, sameAccount } from '../core/identity.mjs';
@@ -100,13 +102,15 @@ export async function startChannelHost({
   api, workspacePath, stateDir, longMemory, rag, readConfig, readRoleState, readRoleCard, isSensitive,
   authorizeQqProfile = () => false, readQqPersona = () => '',
   canRunTurns = () => true, enableTextTools = false, log = () => {}, intervalMs = 500,
+  reminderNow = Date.now, reminderIntervalMs = 60_000,
 } = {}) {
   if (typeof stateDir !== 'string' || !isAbsolute(stateDir) ||
       typeof workspacePath !== 'string' || !isAbsolute(workspacePath) ||
       !longMemory?.channelArchive ||
-      ![readConfig, canRunTurns, log, authorizeQqProfile, readQqPersona].every((fn) => typeof fn === 'function') ||
+      ![readConfig, canRunTurns, log, authorizeQqProfile, readQqPersona, reminderNow].every((fn) => typeof fn === 'function') ||
       typeof enableTextTools !== 'boolean' || (enableTextTools && typeof isSensitive !== 'function') ||
-      !Number.isSafeInteger(intervalMs) || intervalMs < 1 || intervalMs > 60_000) {
+      !Number.isSafeInteger(intervalMs) || intervalMs < 1 || intervalMs > 60_000 ||
+      !Number.isSafeInteger(reminderIntervalMs) || reminderIntervalMs < 1) {
     throw new TypeError('Invalid channel host configuration');
   }
   stateDir = resolve(stateDir);
@@ -118,7 +122,9 @@ export async function startChannelHost({
   let inbox;
   try {
     if (enableTextTools || entryStat(outboxFile)) outbox = openChannelOutbox(outboxFile);
-    inbox = openChannelInbox(join(stateDir, 'inbox.sqlite'), { archive: longMemory.channelArchive, outbox });
+    inbox = openChannelInbox(join(stateDir, 'inbox.sqlite'), {
+      archive: longMemory.channelArchive, getOutbox: () => outbox,
+    });
   } catch (error) {
     outbox?.close();
     throw error;
@@ -131,6 +137,8 @@ export async function startChannelHost({
   const projectionFailures = new Set();
   let hosted;
   let textHosted;
+  let reminders;
+  let reminderSender;
   let toolServer;
   let timer;
   let closing;
@@ -153,7 +161,10 @@ export async function startChannelHost({
   }
 
   function readChannels() {
-    try { return readSync(readConfig)?.channels; } catch { return null; }
+    try {
+      const config = readSync(readConfig);
+      return isRecord(config) ? config.channels : null;
+    } catch { return null; }
   }
 
   function refreshEntry(entry, settings) {
@@ -180,10 +191,16 @@ export async function startChannelHost({
     } catch { /* Malformed or unavailable settings provide no authorization. */ }
 
     const active = policy?.enabled === true;
+    let proactive;
+    try { proactive = active ? structuredClone(settings.proactive) : undefined; }
+    catch { /* An invalid reminder setting cannot authorize a scan. */ }
+    if (entry.active !== active || !isDeepStrictEqual(entry.policy, policy) ||
+        !isDeepStrictEqual(entry.proactive, proactive)) entry.nextReminderScanAt = 0;
     if (entry.active !== active) entry.pollEpoch++;
     if (!isDeepStrictEqual(entry.policy, policy)) clearScopes(entry);
     entry.active = active;
     entry.policy = policy;
+    entry.proactive = proactive;
   }
 
   function reload(checkSharedScopes = true) {
@@ -297,7 +314,49 @@ export async function startChannelHost({
 
   function adapterFor(account) {
     const entry = entryFor(account);
-    return entry && readPolicy(entry)?.enabled === true && textToolsAllowed ? entry.adapter : null;
+    return entry && readPolicy(entry)?.enabled === true ? entry.adapter : null;
+  }
+
+  function readReminderPolicy(source) {
+    const entry = entryFor(source.conversation);
+    const policy = entry && readPolicy(entry);
+    if (policy?.enabled !== true || roleSilent || typeof entry.adapter?.sendText !== 'function') return null;
+    const conversationKey = encodeConversationKey(source.conversation);
+    const bindingRevision = bindings.revisionForConversation(conversationKey);
+    if (bindings.resolve(source).bindingRevision !== bindingRevision) return null;
+    return { policy, proactive: entry.proactive, bindingRevision };
+  }
+
+  function getDeliveryStatus(account, operationId) {
+    return stopped ? null : outbox?.getDeliveryStatus(account, operationId) ?? null;
+  }
+
+  function standaloneReminderSender() {
+    // The hosted tool sender already claims the shared queue when present.
+    reminderSender ??= createChannelTextSender({
+      store: outbox, adapterFor, isSensitive: containsSensitive, authorize: reminders.authorize, remindersOnly: true,
+    });
+    return reminderSender;
+  }
+
+  function scheduleReminders(entry) {
+    if (!reminders || !entry.active || roleSilent || !entry.adapter ||
+        !readChannelReminderPolicy(entry.proactive)) return;
+    const timestamp = performance.now();
+    if (timestamp < entry.nextReminderScanAt) return;
+    entry.nextReminderScanAt = timestamp + reminderIntervalMs;
+    try {
+      if (!outbox) {
+        prepareState(stateDir, workspacePath);
+        outbox = openChannelOutbox(outboxFile);
+      }
+      const submitText = textHosted?.submitReminderText ?? standaloneReminderSender().submitText;
+      reminders.scan(entry.account, entry.proactive, submitText);
+      entry.failures.delete('reminders');
+    } catch {
+      if (!entry.failures.has('reminders')) report(`${entry.account.platform} reminder scan failed`);
+      entry.failures.add('reminders');
+    }
   }
 
   function containsSensitive(text) {
@@ -535,11 +594,24 @@ export async function startChannelHost({
     for (const original of originals) {
       const key = accountKey(original);
       if (original.platform !== account.platform || key === registeredKey || recoveryAccounts.has(key)) continue;
-      const policy = { ...original, enabled: false };
-      recoveryAccounts.set(key, {
-        account: original, binding: inbox.bind(original, () => policy), policy, cursor: 0, failures: new Set(),
-      });
+      addRecoveryAccount(original);
     }
+  }
+
+  function addRecoveryAccount(account, awaitRegistration = false) {
+    const policy = { ...account, enabled: false };
+    recoveryAccounts.set(accountKey(account), {
+      account, binding: inbox.bind(account, () => policy), policy, cursor: 0, failures: new Set(), awaitRegistration,
+    });
+  }
+
+  function canRecover(entry) {
+    // Cold journals cannot tell whether an enabled platform is merely waiting
+    // for authentication. Wait for a verified registration or explicit disable.
+    // A verified replacement may retire work for the previous account.
+    if (!entry.awaitRegistration || accounts.has(entry.account.platform)) return true;
+    const channels = readChannels();
+    return channels !== null && channels?.[entry.account.platform]?.enabled !== true;
   }
 
   function registerAccount(input, { adapter = null, isCurrent = () => true, observationVerified = false, isSensitive } = {}) {
@@ -552,7 +624,7 @@ export async function startChannelHost({
     }
     const entry = {
       account, adapter, isCurrent, isSensitive, observationVerified, scopes: new Map(),
-      policy: null, active: false, transport: null, pollEpoch: 0, cursor: 0, failures: new Set(),
+      policy: null, active: false, transport: null, pollEpoch: 0, cursor: 0, failures: new Set(), nextReminderScanAt: 0,
     };
     refreshEntry(entry, readChannels()?.[account.platform]);
     if (!entry.active) throw new Error('Channel account is unavailable');
@@ -664,16 +736,21 @@ export async function startChannelHost({
     for (let offset = 0; offset < entries.length; offset += 1) {
       const entry = entries[(accountCursor + offset) % entries.length];
       const recovery = entryFor(entry.account) !== entry;
+      if (recovery && !canRecover(entry)) continue;
+      const coldRecovery = recovery && entry.awaitRegistration && !accounts.has(entry.account.platform);
       try {
-        const hasOutput = textHosted && (!recovery || outbox.hasActive(entry.account));
-        if (activeTurns.size < MAX_TURNS) {
+        if (!recovery) scheduleReminders(entry);
+        const deliver = textHosted && !coldRecovery
+          ? (!recovery || outbox.hasActive(entry.account)) && textHosted.deliverNextText
+          : reminders && outbox?.hasActiveReminders(entry.account) && standaloneReminderSender().deliverNext;
+        if (!coldRecovery && activeTurns.size < MAX_TURNS) {
           const hasPending = scheduleTurn(entry, ready);
-          if (!hasPending && ready && recovery && !hasOutput) recoveryAccounts.delete(accountKey(entry.account));
+          if (!hasPending && ready && recovery && !deliver) recoveryAccounts.delete(accountKey(entry.account));
         }
-        if (hasOutput && !activeSends.has(entry.account.platform)) {
+        if (deliver && !activeSends.has(entry.account.platform)) {
           watch(activeSends, entry.account.platform, entry, 'outbound', () => {
-            if (!stopped && ownsEntry(entry)) {
-              return textHosted.deliverNextText(entry.account);
+            if (!stopped && ownsEntry(entry) && (!recovery || canRecover(entry))) {
+              return deliver(entry.account);
             }
           });
         }
@@ -688,12 +765,20 @@ export async function startChannelHost({
   }
 
   try {
+    if ([isSensitive, longMemory.listChannelDueReminders, longMemory.getChannelReminder].every((fn) => typeof fn === 'function')) {
+      reminders = createChannelReminders({ longMemory, readPolicy: readReminderPolicy, getDeliveryStatus, now: reminderNow });
+    }
     const runnerOptions = { api, workspacePath, longMemory, rag, readRoleState, readRoleCard, readSharedContext, maxConcurrent: MAX_TURNS };
     hosted = createHostedChannelTurnRunner({ ...runnerOptions, isScopeCurrent: (scope) => isScopeCurrent(scope, false) });
+    // Inspect cold journals before opening the tool listener. Startup failure
+    // must not leave a server behind, and only reminder accounts join this lane.
+    for (const account of outbox?.recoveryAccounts() ?? []) {
+      if (outbox.hasActiveReminders(account)) addRecoveryAccount(account, true);
+    }
     if (enableTextTools) {
       textHosted = createHostedChannelTurnRunner({
         ...runnerOptions, isScopeCurrent: (scope) => isScopeCurrent(scope, true),
-        textTools: { store: outbox, adapterFor, authorizeSource, isSensitive: containsSensitive },
+        textTools: { store: outbox, adapterFor, authorizeSource, isSensitive: containsSensitive, authorizeReminder: reminders?.authorize },
         commonTools: {
           authorizeSource: authorizeCommonSource,
           actions: createChannelCommonTools({
@@ -732,7 +817,8 @@ export async function startChannelHost({
   return {
     registerAccount, privateBindings, reload, invalidateAll, close, platformState, readQqSharedMemory, forgetQqSharedMemory,
     // Trusted host callers supply an already-authorized account or conversation.
-    getDeliveryStatus: (account, operationId) => stopped ? null : outbox?.getDeliveryStatus(account, operationId) ?? null,
+    getDeliveryStatus,
+    getPromiseReminderStatus: (source, itemId, due) => stopped ? null : reminders?.getStatus(source, itemId, due) ?? null,
     getConversationDeliveryStats: (conversation) => stopped ? null : outbox?.getConversationDeliveryStats(conversation) ?? null,
     toolCredentials: toolServer ? Object.freeze({ port: toolServer.port, secret: toolServer.secret }) : null,
   };

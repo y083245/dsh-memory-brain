@@ -32,6 +32,15 @@ const OWNER = '100000001';
 const KEY = `private:${OWNER}`;
 const NOW = new Date(2026, 9, 30, 12, 0); // 2026-10-30 周五（规格 §4.1 的固定时刻）
 
+// 真实账本写入只接受当前窗口内的 due；渲染与查询夹具按同一
+// 本地日历基准平移，跨月、跨年和夏令时切换也保留相对间隔。
+function relativeDay(days, base = new Date()) {
+  const date = new Date(base.getFullYear(), base.getMonth(), base.getDate() + days);
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+
 // ── §4.1 normalizeDueDate：全表逐条断言 ─────────────────────────────────
 const DUE_TABLE = [
   ['今天', '2026-10-30'],
@@ -411,10 +420,11 @@ await test('update：at 只在 text / cat / scope 真的传入时刷新', async 
 // ── renderFor：新顺序、标记、隐藏规则 ───────────────────────────────────
 await test('renderFor：块的顺序与「另有 N 条」只数未归档', async () => {
   await withMemory(async (lm) => {
+    const today = relativeDay(0);
     const uid = '800';
     const key = `private:${uid}`;
     const coreTrait = lm.remember({ userId: uid, name: '阿明', cat: 'trait', text: '核心：怕黑', sourceKey: key, core: true }).item;
-    const promise = lm.remember({ userId: uid, name: '阿明', cat: 'pending', text: '周末一起看电影', sourceKey: key, due: '2026-10-30', by: 'them' }).item;
+    const promise = lm.remember({ userId: uid, name: '阿明', cat: 'pending', text: '周末一起看电影', sourceKey: key, due: today, by: 'them' }).item;
     lm.remember({ userId: uid, name: '阿明', cat: 'trait', text: '喜欢吃辣', sourceKey: key });
     for (let i = 1; i <= 18; i += 1) lm.remember({ userId: uid, name: '阿明', cat: 'fact', text: `事实${i}`, sourceKey: key });
     const facts = lm.personView(uid).items.filter((x) => x.cat === 'fact');
@@ -423,7 +433,7 @@ await test('renderFor：块的顺序与「另有 N 条」只数未归档', async
     lm.remember({ userId: uid, name: '阿明', cat: 'event', text: '一起看过海', sourceKey: key });
     lm.remember({ userId: uid, name: '阿明', cat: 'note', text: '他养了一只叫豆豆的猫', sourceKey: key });
 
-    const out = lm.renderFor([uid], key, { today: '2026-10-30' });
+    const out = lm.renderFor([uid], key, { today });
     const lines = out.split('\n');
     assert.equal(lines[0], '· 阿明（QQ 800）');
     const labels = lines.slice(1).map((l) => l.trim().split('：')[0]);
@@ -449,19 +459,21 @@ await test('renderFor：块的顺序与「另有 N 条」只数未归档', async
 
 await test('renderFor：约定排序（过期 → 今天 → 7 天内 → 其余）与标记；已结束的不渲染', async () => {
   await withMemory(async (lm) => {
+    const base = new Date();
+    const date = (offset) => relativeDay(offset, base);
     const uid = '801';
     const key = `private:${uid}`;
     const mk = (text, extra = {}) => lm.remember({ userId: uid, name: '小红', cat: 'pending', text, sourceKey: key, ...extra }).item;
-    const far = mk('很久以后的事', { due: '2026-12-01' });
+    const far = mk('很久以后的事', { due: date(32) });
     const none = mk('没写到期日的事');
-    const soon = mk('三天后的事', { due: '2026-11-02' });
-    const today = mk('今天的事', { due: '2026-10-30' });
-    const older = mk('前天的事', { due: '2026-10-28' });
-    const olderStill = mk('上周的事', { due: '2026-10-23' });
-    const doneOne = mk('已经兑现的事', { due: '2026-10-29' });
+    const soon = mk('三天后的事', { due: date(3) });
+    const today = mk('今天的事', { due: date(0) });
+    const older = mk('前天的事', { due: date(-2) });
+    const olderStill = mk('上周的事', { due: date(-7) });
+    const doneOne = mk('已经兑现的事', { due: date(-1) });
     lm.update({ userId: uid, itemId: doneOne.id, status: 'done', viewerKey: key });
 
-    const out = lm.renderFor([uid], key, { today: '2026-10-30' });
+    const out = lm.renderFor([uid], key, { today: date(0) });
     const line = out.split('\n').find((l) => l.trim().startsWith('约定/没聊完：'));
     assert.ok(line, out);
     const order = [olderStill.text, older.text, today.text, soon.text].map((t) => line.indexOf(t));
@@ -473,13 +485,13 @@ await test('renderFor：约定排序（过期 → 今天 → 7 天内 → 其余
     assert.ok(line.includes('【已过期7天，兑现了吗？】上周的事'), line);
     assert.ok(line.includes('【已过期2天，兑现了吗？】前天的事'), line);
     assert.ok(line.includes('【今天到期】今天的事'), line);
-    assert.ok(line.includes('【11-02到期】三天后的事'), line);
+    assert.ok(line.includes(`【${date(3).slice(5)}到期】三天后的事`), line);
     assert.ok(!/【[^】]*】没写到期日的事/.test(line), '没有 due 的不加标记');
     assert.ok(line.includes('没写到期日的事〔'), line);
 
     // by 标记插在文字后、编号前
     lm.update({ userId: uid, itemId: today.id, by: 'me', viewerKey: key });
-    const out2 = lm.renderFor([uid], key, { today: '2026-10-30' });
+    const out2 = lm.renderFor([uid], key, { today: date(0) });
     assert.ok(out2.includes(`【今天到期】今天的事（你答应的）〔${today.id}〕`), out2);
   });
 });
@@ -504,22 +516,24 @@ await test('renderFor：today 缺省用本地今天；空账本 / 全是已结�
 // ── 新增查询：duePromises / visibleTo / archiveRows ─────────────────────
 await test('duePromises：只出未归档、open、当天的约定，按人分组', async () => {
   await withMemory(async (lm) => {
-    const a = lm.remember({ userId: '901', name: '甲', cat: 'pending', text: '甲的约定一', sourceKey: 'private:901', due: '2026-10-30' }).item;
-    lm.remember({ userId: '901', name: '甲', cat: 'pending', text: '甲的约定二', sourceKey: 'private:901', due: '2026-10-30' });
-    lm.remember({ userId: '901', name: '甲', cat: 'pending', text: '甲别的日子', sourceKey: 'private:901', due: '2026-10-31' });
-    const b = lm.remember({ userId: '902', name: '乙', cat: 'pending', text: '乙的约定', sourceKey: 'private:902', due: '2026-10-30' }).item;
+    const base = new Date();
+    const today = relativeDay(0, base);
+    const a = lm.remember({ userId: '901', name: '甲', cat: 'pending', text: '甲的约定一', sourceKey: 'private:901', due: today }).item;
+    lm.remember({ userId: '901', name: '甲', cat: 'pending', text: '甲的约定二', sourceKey: 'private:901', due: today });
+    lm.remember({ userId: '901', name: '甲', cat: 'pending', text: '甲别的日子', sourceKey: 'private:901', due: relativeDay(1, base) });
+    const b = lm.remember({ userId: '902', name: '乙', cat: 'pending', text: '乙的约定', sourceKey: 'private:902', due: today }).item;
     lm.update({ userId: '902', itemId: b.id, status: 'done', viewerKey: 'private:902' });
-    const c = lm.remember({ userId: '903', name: '丙', cat: 'pending', text: '丙的约定', sourceKey: 'private:903', due: '2026-10-30' }).item;
+    const c = lm.remember({ userId: '903', name: '丙', cat: 'pending', text: '丙的约定', sourceKey: 'private:903', due: today }).item;
     lm.update({ userId: '903', itemId: c.id, archived: true, viewerKey: 'private:903' });
 
-    const r = lm.duePromises('2026-10-30');
+    const r = lm.duePromises(today);
     assert.equal(r.length, 1, '已兑现 / 已归档的人不出现');
     assert.equal(r[0].userId, '901');
     assert.equal(r[0].name, '甲');
     assert.deepEqual(r[0].items.map((x) => x.text), ['甲的约定一', '甲的约定二']);
     assert.equal(r[0].items[0].id, a.id);
     assert.deepEqual(lm.duePromises(''), []);
-    assert.deepEqual(lm.duePromises('2026-01-01'), []);
+    assert.deepEqual(lm.duePromises(relativeDay(-1, base)), []);
   });
 });
 

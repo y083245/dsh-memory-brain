@@ -78,7 +78,7 @@ async function sendWithTimeout(sendText, request, timeoutMs, attempt, maxAttempt
 // authorize checks that the grant is bound to the exact source and target and
 // still matches the current generation, capability and mute state.
 export function createChannelTextSender({
-  store, authorize, adapterFor, isSensitive, requestTimeoutMs = 15_000, maxAttempts = MAX_REQUEST_ATTEMPTS,
+  store, authorize, adapterFor, isSensitive, remindersOnly = false, requestTimeoutMs = 15_000, maxAttempts = MAX_REQUEST_ATTEMPTS,
 } = {}) {
   if (![store?.enqueue, store?.claim, store?.claimRemainingMs, store?.settle, store?.get,
     authorize, adapterFor, isSensitive].every((callback) => typeof callback === 'function')) {
@@ -136,7 +136,7 @@ export function createChannelTextSender({
       return null;
     }
     if (account.platform === 'qq') return null;
-    const claim = store.claim(account);
+    const claim = remindersOnly ? store.claim(account, { remindersOnly: true }) : store.claim(account);
     if (!claim) return null;
     const settle = (result) => store.settle(account, claim, result) ?? store.get(account, claim.operationId);
 

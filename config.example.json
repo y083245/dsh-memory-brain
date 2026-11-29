@@ -21,12 +21,14 @@
     "feishu": {
       "enabled": false,
       "appId": "",
-      "appSecretEnv": "FEISHU_APP_SECRET"
+      "appSecretEnv": "FEISHU_APP_SECRET",
+      "proactive": { "enabled": false, "at": "10:00", "quiet": [3, 8], "maxAgeHours": 24, "maxPerScan": 5 }
     },
     "telegram": {
       "enabled": false,
       "botTokenEnv": "TELEGRAM_BOT_TOKEN",
-      "proxyUrlEnv": "TELEGRAM_PROXY_URL"
+      "proxyUrlEnv": "TELEGRAM_PROXY_URL",
+      "proactive": { "enabled": false, "at": "10:00", "quiet": [3, 8], "maxAgeHours": 24, "maxPerScan": 5 }
     },
     "textTools": false
   },
